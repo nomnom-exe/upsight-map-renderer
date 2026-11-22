@@ -414,3 +414,13 @@ subsequent releases; do not replace an existing release asset.
 `Report an issue <https://github.com/nomnom-exe/upsight-map-renderer/issues>`_ |
 `Pull requests <https://github.com/nomnom-exe/upsight-map-renderer/pulls>`_ |
 `Build checks <https://github.com/nomnom-exe/upsight-map-renderer/actions>`_
+
+
+Integration notes
+-----------------
+
+The route planner originally carried its own copy of the renderer. Moving its
+Routes view to the shared package gave the application one dependency to update.
+The integration work included updating the tests, Docker build and setup guide.
+The two examples above show what belongs to the host: a standalone application
+can supply its own scene, while an existing MapLibre application supplies its map.
