@@ -6,6 +6,7 @@
  */
 
 import earcut from "earcut";
+import type { BatchedGeometryBuilder } from "./batchedGeometry.js";
 import { localFrame } from "../geo/math.js";
 import type { GeoFeature, Position } from "../geo/types.js";
 import { buildCityModels } from "./models/cityModels.js";
@@ -70,11 +71,12 @@ export function buildGeometry(
   origin: Position,
   keyOf: (id: string) => number,
   detail: 0 | 1,
+  builders?: ReadonlyMap<string, BatchedGeometryBuilder>,
 ): MeshData {
   const all = [...features],
     models = all.filter((f) => f.model);
   if (models.length === all.length && all.length)
-    return buildCityModels(models, origin, keyOf, detail);
+    return buildCityModels(models, origin, keyOf, detail, builders);
   const positions: number[] = [],
     colors: number[] = [],
     keys: number[] = [],
@@ -222,7 +224,7 @@ export function buildGeometry(
     faceIds,
   };
   if (!models.length) return basic;
-  const city = buildCityModels(models, origin, keyOf, detail),
+  const city = buildCityModels(models, origin, keyOf, detail, builders),
     offset = basic.positions.length / 3;
   const join = (a: Float32Array, b: Float32Array) => {
     const result = new Float32Array(a.length + b.length);

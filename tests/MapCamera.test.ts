@@ -74,6 +74,38 @@ describe("owned geographic camera", () => {
     expect(c.project(anchor)!.x).toBeCloseTo(700, 1);
     expect(c.project(anchor)!.y).toBeCloseTo(450, 1);
   });
+  it("keeps a raised target framed as the viewport resizes and restores ground on an ordinary view", () => {
+    const p: Position = [103.9056, 1.4112], c = new MapCamera(p);
+    c.resize(900, 600);
+    const view = { center: p, pitch: 65, zoom: 20, bearing: 28 };
+    c.setView(view, 8);
+    expect(c.project(p, 8)!.y).toBeCloseTo(300, 3);
+    expect(c.project(p, 0)!.y).toBeGreaterThan(300);
+    c.resize(600, 400);
+    expect(c.project(p, 8)!.y).toBeCloseTo(200, 3);
+    expect(c.state).toEqual(view);
+    c.setView({ zoom: 19 }, NaN);
+    expect(c.state.zoom).toBe(20);
+    c.setView({});
+    expect(c.project(p, 0)!.y).toBeCloseTo(200, 3);
+    expect(c.project(p, 8)!.y).toBeLessThan(200);
+  });
+  it("keeps the elevated target centred during standalone pan and zoom", () => {
+    const p: Position = [103.9056, 1.4112];
+    const camera = new MapCamera(p);
+    camera.resize(900, 600);
+    camera.setView({ center: p, pitch: 65, zoom: 20, bearing: 28 }, 8);
+    camera.pan(450, 300, 450, 300);
+    expect(camera.project(p, 8)!.y).toBeCloseTo(300, 3);
+
+    camera.pan(450, 300, 480, 330);
+    expect(camera.project(camera.state.center, 8)!.y).toBeCloseTo(300, 3);
+    const anchor = camera.screenToGround(600, 400)!;
+    camera.zoomAt(0.5, 600, 400);
+    expect(camera.project(camera.state.center, 8)!.y).toBeCloseTo(300, 3);
+    expect(camera.project(anchor)!.x).toBeCloseTo(600, 2);
+    expect(camera.project(anchor)!.y).toBeCloseTo(400, 2);
+  });
   it("supports a first-person horizon without allowing placement in the sky", () => {
     const c = new MapCamera([103.852, 1.287]);
     c.resize(1000, 600);

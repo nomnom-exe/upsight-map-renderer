@@ -14,6 +14,42 @@ export const rgb = (hex: string): RGB =>
   [1, 3, 5].map(
     (i) => parseInt(hex.slice(i, i + 2), 16) / 255,
   ) as unknown as RGB;
+// A semicircle with eight intervals has a maximum chord error of 1.9% of its radius.
+const capArc = Array.from({ length: 9 }, (_, i) => {
+  const a = i * Math.PI / 8;
+  return [Math.sin(a), Math.cos(a)] as const;
+});
+/** Half-width offset at a ribbon vertex, shared by road paint and solid decks. */
+export function ribbonJoin(previous: V2 | undefined, center: V2, next: V2 | undefined): [number, number, number] {
+  const a = previous ?? center, b = previous ? center : next ?? center;
+  const dx = b[0] - a[0], dz = b[1] - a[1];
+  const previousLength = Math.hypot(dx, dz) || 1;
+  const beforeX = -dz / previousLength, beforeZ = dx / previousLength;
+  const nextDx = next ? next[0] - center[0] : dx, nextDz = next ? next[1] - center[1] : dz;
+  const nextLength = next ? Math.hypot(nextDx, nextDz) || 1 : previousLength;
+  const afterX = -nextDz / nextLength, afterZ = nextDx / nextLength;
+  const length = Math.hypot(beforeX + afterX, beforeZ + afterZ);
+  const nx = length < .01 ? afterX : (beforeX + afterX) / length;
+  const nz = length < .01 ? afterZ : (beforeZ + afterZ) / length;
+  return [nx, nz, Math.min(2.5, 1 / Math.max(.1, nx * afterX + nz * afterZ))];
+}
+
+/** Short circular outside edge. Straight and gentle turns keep the original pair of vertices. */
+function exteriorArc(before: V2, center: V2, after: V2, radius: number) {
+  const ax = center[0] - before[0], az = center[1] - before[1];
+  const bx = after[0] - center[0], bz = after[1] - center[1];
+  const turn = Math.atan2(ax * bz - az * bx, ax * bx + az * bz);
+  const side = turn > 0 ? -1 : 1;
+  const start = Math.atan2(az, ax) + side * Math.PI / 2;
+  const count = Math.ceil(Math.abs(turn) / (Math.PI / 8));
+  const offsets: V2[] = [];
+  for (let i = 0; i <= count; i++) {
+    const angle = start + turn * i / count;
+    offsets.push([radius * Math.cos(angle), radius * Math.sin(angle)]);
+  }
+  return { side, offsets };
+}
+
 /** Each triangle belongs to an editable feature. Surface coordinates (UVs) use metres by default. */
 export class MeshWriter {
   private p: number[] = [];
@@ -168,6 +204,9 @@ export class MeshWriter {
     round = true,
     offset = 0,
     segmentMask?: readonly boolean[],
+    distanceOffset = 0,
+    roundJoins = false,
+    neighbours?: { before?: V2; after?: V2 },
   ) {
     if (segmentMask) {
       // Apply the mask before removing duplicate points so it matches the original edges.
@@ -177,7 +216,7 @@ export class MeshWriter {
         const start = edge;
         while (edge < segmentMask.length && segmentMask[edge]) edge++;
         this.ribbon(points.slice(start, edge + 1), typeof width === "number" ? width : width.slice(start, edge + 1),
-          typeof y === "number" ? y : y.slice(start, edge + 1), color, material, false, offset);
+          typeof y === "number" ? y : y.slice(start, edge + 1), color, material, false, offset, undefined, 0, roundJoins);
       }
       if (round) for (const index of [0, points.length - 1]) {
         if (!segmentMask[index === 0 ? 0 : index - 1]) continue;
@@ -196,59 +235,86 @@ export class MeshWriter {
             0.001,
       );
     if (p.length < 2) return;
-    const normal = (a: V2, b: V2): V2 => {
-      const dx = b[0] - a[0],
-        dz = b[1] - a[1],
-        length = Math.hypot(dx, dz) || 1;
-      return [-dz / length, dx / length];
-    };
-    let distance = 0;
-    const pairs: number[][] = [];
+    const first = p[0], last = p[p.length - 1];
+    const closed = p.length > 3 && first.h === last.h && first.width === last.width &&
+      Math.hypot(first.v[0] - last.v[0], first.v[1] - last.v[1]) <= 0.001;
+    let distance = distanceOffset;
+    let previousPair: number[] | undefined;
     for (let i = 0; i < p.length; i++) {
       const {
         v: [x, z],
         h,
         width,
       } = p[i];
-      const before = normal(p[Math.max(0, i - 1)].v, p[i ? i : 1].v);
-      const after = normal(
-        p[i < p.length - 1 ? i : i - 1].v,
-        p[Math.min(p.length - 1, i + 1)].v,
-      );
-      let nx = before[0] + after[0],
-        nz = before[1] + after[1];
-      const length = Math.hypot(nx, nz);
-      if (length < 0.01) {
-        nx = after[0];
-        nz = after[1];
-      } else {
-        nx /= length;
-        nz /= length;
-      }
-      const scale = Math.min(
-        2.5,
-        1 / Math.max(0.1, nx * after[0] + nz * after[1]),
-      );
+      const before = i > 0 ? p[i - 1].v : closed ? p[p.length - 2].v : neighbours?.before;
+      const after = i < p.length - 1 ? p[i + 1].v : closed ? p[1].v : neighbours?.after;
+      const [nx, nz, scale] = ribbonJoin(before, p[i].v, after);
       if (i) distance += Math.hypot(x - p[i - 1].v[0], z - p[i - 1].v[1]);
-      pairs.push(
-        [-1, 1].map((side) => {
-          const across = (offset + (side * width) / 2) * scale;
-          return this.vertex(
-            [x + nx * across, h, z + nz * across],
-            color,
-            [(side * width) / 2, distance],
-            material,
-          );
-        }),
-      );
-      if (i) {
-        this.tri(pairs[i - 1][0], pairs[i - 1][1], pairs[i][1]);
-        this.tri(pairs[i - 1][0], pairs[i][1], pairs[i][0]);
+      const half = width / 2;
+      const vertex = (dx: number, dz: number, side: number) =>
+        this.vertex([x + dx, h, z + dz], color, [side * half, distance], material);
+      const mitre = (side: number) => vertex(nx * (offset + side * half) * scale, nz * (offset + side * half) * scale, side);
+      // At sharp route turns the outer mitre can extend well beyond the stroke width.
+      // Round that edge only. The two road-facing faces still meet at the original grade.
+      const arc = roundJoins && !offset && before && after && scale > 1.035
+        ? exteriorArc(before, p[i].v, after, half) : undefined;
+      let incoming: number[], outgoing: number[];
+      if (arc) {
+        const inner = mitre(-arc.side);
+        const edge = arc.offsets.map(([dx, dz]) => vertex(dx, dz, arc.side));
+        const pair = (outside: number) => arc.side < 0 ? [outside, inner] : [inner, outside];
+        incoming = pair(edge[0]);
+        outgoing = pair(edge[edge.length - 1]);
+        // The last cross-section of a closed route repeats its first corner.
+        if (!closed || i < p.length - 1) for (let j = 1; j < edge.length; j++) {
+          if (arc.side < 0) this.tri(inner, edge[j], edge[j - 1]);
+          else this.tri(inner, edge[j - 1], edge[j]);
+        }
+      } else {
+        incoming = outgoing = [mitre(-1), mitre(1)];
       }
+      if (previousPair) {
+        this.tri(previousPair[0], previousPair[1], incoming[1]);
+        this.tri(previousPair[0], incoming[1], incoming[0]);
+      }
+      previousPair = outgoing;
     }
-    if (round)
-      for (const end of [p[0], p[p.length - 1]])
-        this.disc(end.v[0], end.h, end.v[1], end.width / 2, color);
+    if (round && !closed) {
+      // A real road end extends half a road width beyond the final mapped node.
+      // Give the cap plain asphalt so dash paint ends at that node.
+      const capMaterial = material >= 18 && material <= 28 ? 15 : material === 14 || material === 15 ? material : 0;
+      if (!neighbours?.before) this.ribbonCap(first.v, p[1].v, first.h, first.width / 2, color, -offset, capMaterial);
+      if (!neighbours?.after) this.ribbonCap(last.v, p[p.length - 2].v, last.h, last.width / 2, color, offset, capMaterial);
+    }
+  }
+  ribbonCap(end: V2, adjacent: V2, height: number, radius: number, color: RGB, offset: number, material: number,
+    shell?: { thickness: number; underside: RGB; edge: RGB }) {
+    // Extend only beyond the last cross-section. A full disc overlaps the strip,
+    // especially visibly at the end of a sloping road.
+    const dx = end[0] - adjacent[0], dz = end[1] - adjacent[1];
+    const length = Math.hypot(dx, dz);
+    if (length <= 0.001) return;
+    const x = dx / length, z = dz / length;
+    const cx = end[0] - z * offset, cz = end[1] + x * offset;
+    let first = 0, previous = 0, firstBottom = 0, previousBottom = 0;
+    let previousPoint: V3 | undefined;
+    for (let i = 0; i < capArc.length; i++) {
+      const [forward, side] = capArc[i];
+      const point: V3 = [cx + radius * (forward * x - side * z), height, cz + radius * (forward * z + side * x)];
+      const current = this.vertex(point, color, [0, 0], material);
+      if (shell) {
+        const y = height - shell.thickness, bottom: V3 = [point[0], y, point[2]];
+        const below = this.vertex(bottom, shell.underside);
+        if (!i) firstBottom = below;
+        else if (i > 1) this.tri(firstBottom, below, previousBottom);
+        if (previousPoint) this.quad(previousPoint, [previousPoint[0], y, previousPoint[2]], bottom, point, shell.edge);
+        previousPoint = point;
+        previousBottom = below;
+      }
+      if (i === 0) first = current;
+      else if (i > 1) this.tri(first, previous, current);
+      previous = current;
+    }
   }
   disc(x: number, y: number, z: number, r: number, color: RGB) {
     const c = this.vertex([x, y, z], color);

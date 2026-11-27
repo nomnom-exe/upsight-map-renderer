@@ -23,7 +23,8 @@ import type { ViewportSnapshot } from "../geo/Viewport.js";
 import type { SceneStore } from "../geo/SceneStore.js";
 import type { LayerName, Position } from "../geo/types.js";
 import { BatchIndex, type Batch } from "./BatchIndex.js";
-import { buildVehicleGeometry, type MeshData } from "./geometry.js";
+import { buildGeometry, buildVehicleGeometry, type MeshData } from "./geometry.js";
+import { indexGeometryBuilders } from "./batchedGeometry.js";
 import { GeometryBuilder } from "./GeometryBuilder.js";
 import { batchDetail, deviceQuality, type RenderQuality } from "./quality.js";
 import type { RendererHandle, RendererOptions, VehiclePose } from "./types.js";
@@ -57,6 +58,18 @@ function meshBytes(data: MeshData) {
     (data.surface?.byteLength ?? data.positions.byteLength) + data.indices.byteLength;
 }
 
+// The surface matcher can update the mask well outside the driver's current road.
+// Bound both the input scan and geometry. 768 edges covers all measured windows on the 9.8 km TPE drive.
+function smallMaskedGuide(batch: Batch) {
+  if (batch.layer !== "route" || batch.features.size !== 1) return false;
+  const feature = batch.features.values().next().value;
+  const mask = feature?.model?.line?.segmentMask;
+  if (feature?.model?.kind !== "line" || !mask || mask.length > 10000) return false;
+  let edges = 0;
+  for (const visible of mask) if (visible && ++edges > 768) return false;
+  return true;
+}
+
 function worldAt(origin: Position, elevation = 0) {
   const { anchor, scale } = localFrame(origin);
   return Matrix.Compose(
@@ -76,7 +89,7 @@ export class BabylonRenderer implements RendererHandle {
   private surfaceShader!: string;
   private scene?: Scene;
   private instrumentation?: SceneInstrumentation;
-  private index = new BatchIndex();
+  private index: BatchIndex;
   private cache = new Map<string, Cached>();
   private keys = new Map<string, number>();
   private keyOwners = new Map<string, string>();
@@ -87,6 +100,7 @@ export class BabylonRenderer implements RendererHandle {
   private selected: string | null = null;
   private hidden = new Set<LayerName>();
   private vehiclePose: VehiclePose | null = null;
+  private vehicleVisible = false;
   private vehicle?: Cached;
   private cameraMatrix?: Matrix;
   private frame = 0;
@@ -120,15 +134,16 @@ export class BabylonRenderer implements RendererHandle {
   ) {
     try {
       this.quality = options.quality ?? deviceQuality();
+      const builders = indexGeometryBuilders(options.geometryBuilders);
+      this.index = new BatchIndex(builders, options.onError);
       let worker: Worker | null = null;
       try {
-        worker = options.createGeometryWorker ? options.createGeometryWorker() : new Worker(new URL("./geometry.worker.js", import.meta.url), {
-          type: "module",
-        });
+        if (options.createGeometryWorker) worker = options.createGeometryWorker();
+        else if (!builders.size) worker = new Worker(new URL("./geometry.worker.js", import.meta.url), { type: "module" });
       } catch {
         /* If the worker is unavailable, the builder runs one batch at a time on the main thread. */
       }
-      this.builder = new GeometryBuilder(worker, this.quality.cacheBytes / 4);
+      this.builder = new GeometryBuilder(worker, this.quality.cacheBytes / 4, builders, options.onError);
       this.engine = new Engine(
         shared?.context ?? canvas,
         !shared && this.quality.name !== "mobile",
@@ -277,8 +292,11 @@ export class BabylonRenderer implements RendererHandle {
     this.invalidate();
   }
   setVehicle(pose: VehiclePose | null) {
+    const wasVisible = this.vehicleVisible;
     this.vehiclePose = pose;
-    this.requestFrame();
+    // Keep the previous submitted visibility even when the host reuses a pose object.
+    this.vehicleVisible = Boolean(pose?.visible);
+    if (wasVisible || this.vehicleVisible) this.requestFrame();
   }
   private createMesh(
     id: string,
@@ -445,6 +463,9 @@ export class BabylonRenderer implements RendererHandle {
             !this.hidden.has(this.index.batches.get(id)!.layer),
         );
       candidates.sort((a, b) => {
+        // Give a refreshed guide the first upload slot, even while the city worker is occupied.
+        const routeA = this.index.batches.get(a)!.layer === "route", routeB = this.index.batches.get(b)!.layer === "route";
+        if (routeA !== routeB) return Number(routeB) - Number(routeA);
         // Give selected features, routes and user objects first choice of the available batch slots.
         if (essential(a) !== essential(b)) return Number(essential(b)) - Number(essential(a));
         const x = this.index.batches.get(a)!.origin,
@@ -499,7 +520,14 @@ export class BabylonRenderer implements RendererHandle {
           const queued = [...this.work.values()].filter(
             (value) => !value.failed,
           ).length;
-          if (!job && this.builder && this.builder.pending < 2 && queued < 2) {
+          let replacement: MeshData | undefined;
+          if (!job && entry && !built && (entry.batch !== batch || entry.version !== batch.version) && smallMaskedGuide(batch)) {
+            // Swap directly to the newly certified surface. Showing the previous mesh
+            // would leave a newly hidden tunnel or changed road level visible while the worker runs.
+            const started = performance.now();
+            replacement = buildGeometry(batch.features.values(), batch.origin, key => this.keys.get(key)!, detail);
+            this.lastBuildMs = performance.now() - started;
+          } else if (!job && this.builder && this.builder.pending < 2 && queued < 2) {
             job = { batch, version: batch.version, detail, controller: new AbortController() };
             this.work.set(id, job);
             const ticket = job,
@@ -534,8 +562,9 @@ export class BabylonRenderer implements RendererHandle {
                 this.invalidate();
               });
           }
+          const data = replacement ?? job?.data;
           if (
-            !job?.data ||
+            !data ||
             built >= this.quality.uploadsPerFrame ||
             (built > 0 &&
               performance.now() - start > this.quality.uploadBudgetMs)
@@ -546,7 +575,6 @@ export class BabylonRenderer implements RendererHandle {
             entry?.mesh.setEnabled(entry.batch === batch && entry.version === batch.version);
             continue;
           }
-          const data = job.data;
           this.work.delete(id);
           const uploadBytes = meshBytes(data), triangles = data.indices.length / 3;
           if (detail && !essential(id) && (uploadBytes > this.quality.cacheBytes || triangles > triangleLimit)) {
@@ -611,6 +639,9 @@ export class BabylonRenderer implements RendererHandle {
           this.cache.delete(id);
         }
       this.dirty = pending;
+      // An earlier, higher-priority batch may have found both slots occupied.
+      // Uploading the completed meshes frees those slots without waking an idle map.
+      if (pending && built > 0) needsFrame = true;
     }
     const uploadMs = performance.now() - start;
     this.totalUploadedBytes += bytes;
@@ -626,7 +657,7 @@ export class BabylonRenderer implements RendererHandle {
     if (this.vehicle) {
       const p = this.vehiclePose;
       this.vehicle.mesh.setEnabled(
-        Boolean(p?.visible) && !this.hidden.has("route"),
+        this.vehicleVisible && !this.hidden.has("route"),
       );
       if (p) {
         this.vehicle.world = Matrix.RotationY(p.bearing * RAD).multiply(

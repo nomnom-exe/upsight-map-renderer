@@ -1,22 +1,36 @@
 /**
  * @file geo/routeSurface.ts
- * @brief Match a route to mapped road surfaces for display. Its path stays the same.
+ * @brief Match route geometry to mapped road surfaces and recover rounded coordinates from annotated edges.
  * @author Norman
  */
 import { distance, localFrame } from "./math.js";
-import { ASPHALT_OFFSET, roadBaseHeight } from "./elevations.js";
+import { ASPHALT_OFFSET, gradeFraction, junctionIncline, roadBaseHeight } from "./elevations.js";
 import { geometry, validateFeature } from "./validation.js";
+import { blockedByBuilding, buildingVolume, isRouteBuilding, type BuildingVolume } from "./routeBuilding.js";
 import type { GeoFeature, Position, RouteData, RouteSurfaceState } from "./types.js";
 
 type XY = readonly [number, number];
-type Segment = { a: XY; b: XY; h0: number; h1: number; width: number; hidden: boolean; nodes?: readonly number[] };
+type Segment = { a: XY; b: XY; h0: number; h1: number; width: number; hidden: boolean; incline?: readonly [number, number]; osm?: { pair: string; from: Position; to: Position } };
+type GradeChange = { x: number; y: number; direction: XY; width: number };
 const CELL = 50, MATCH_DISTANCE = 6, MAX_SEGMENTS = 100000, MAX_CHECKS = 250000, MAX_POINT_CHECKS = 512, MAX_POINTS = 10000;
+const MAX_ROAD_CELLS = 256, MAX_PRECISION_CHECKS = 30000;
 const pairKey = (a: number, b: number) => a < b ? `${a}:${b}` : `${b}:${a}`;
 const dot = (a: XY, b: XY) => a[0] * b[0] + a[1] * b[1];
 const unit = (a: XY, b: XY): XY => {
   const dx = b[0] - a[0], dy = b[1] - a[1], length = Math.hypot(dx, dy) || 1;
   return [dx / length, dy / length];
 };
+
+/** Rows touched by a long diagonal within one grid column, including the match
+ * distance on both axes. This covers both endpoints and roads along cell edges. */
+function roadRowsInColumn(a: XY, b: XY, column: number): [number, number] {
+  const dx = b[0] - a[0], dy = b[1] - a[1];
+  const t = (x: number) => Math.max(0, Math.min(1, (x - a[0]) / dx));
+  const first = a[1] + dy * t(column * CELL - MATCH_DISTANCE);
+  const last = a[1] + dy * t((column + 1) * CELL + MATCH_DISTANCE);
+  return [Math.floor((Math.min(first, last) - MATCH_DISTANCE) / CELL),
+    Math.floor((Math.max(first, last) + MATCH_DISTANCE) / CELL)];
+}
 
 /** Find the stretch of a route edge that runs along a road. A short tunnel or slope
  * can fall between samples taken 10 m apart. */
@@ -45,7 +59,7 @@ function corridorOverlap(a: XY, b: XY, s: Segment): readonly [number, number] | 
 function heightAt(s: Segment, p: XY) {
   const dx = s.b[0] - s.a[0], dy = s.b[1] - s.a[1];
   const t = Math.max(0, Math.min(1, ((p[0] - s.a[0]) * dx + (p[1] - s.a[1]) * dy) / (dx * dx + dy * dy)));
-  return s.h0 + (s.h1 - s.h0) * t;
+  return s.h0 + (s.h1 - s.h0) * gradeFraction(t, s.incline);
 }
 
 /** Rebuild the index when the road data changes and reuse it as the camera moves.
@@ -54,11 +68,30 @@ function heightAt(s: Segment, p: XY) {
 export class RoadSurfaceIndex {
   private frame: ReturnType<typeof localFrame>;
   private cells = new Map<string, Segment[]>();
+  private gradeChanges = new Map<string, GradeChange[]>();
+  private buildings = new Map<string, BuildingVolume[]>();
+  private largeBuildings: BuildingVolume[] = [];
   private incomplete = false;
   constructor(roads: readonly GeoFeature[], origin: Position) {
     this.frame = localFrame(origin);
-    let count = 0, memberships = 0;
+    let count = 0, memberships = 0, buildingVertices = 0;
     outer: for (const input of roads) {
+      if (isRouteBuilding(input) && input.geometry.type === "Polygon") {
+        buildingVertices += input.geometry.coordinates.reduce((n, ring) => n + ring.length, 0);
+        if (buildingVertices > MAX_SEGMENTS) { this.incomplete = true; break; }
+        const volume = buildingVolume(validateFeature(input), this.frame.project);
+        const b = volume.bounds, x0 = Math.floor(b.west / CELL), x1 = Math.floor(b.east / CELL);
+        const y0 = Math.floor(b.south / CELL), y1 = Math.floor(b.north / CELL);
+        if ((x1 - x0 + 1) * (y1 - y0 + 1) > 256) {
+          if (this.largeBuildings.length >= 64) { this.incomplete = true; break; }
+          this.largeBuildings.push(volume);
+        } else for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) {
+          if (++memberships > 500000) { this.incomplete = true; break outer; }
+          const key = `${x}:${y}`, bucket = this.buildings.get(key) ?? [];
+          bucket.push(volume); this.buildings.set(key, bucket);
+        }
+        continue;
+      }
       if (input.layer !== "roads" || input.model?.kind !== "road") continue;
       const f = validateFeature(input);
       if (f.geometry.type !== "LineString" || f.model?.road?.footway) continue;
@@ -67,21 +100,110 @@ export class RoadSurfaceIndex {
       for (let i = 1; i < points.length; i++) {
         if (++count > MAX_SEGMENTS) { this.incomplete = true; break outer; }
         const a = points[i - 1], b = points[i];
-        if (Math.hypot(b[0] - a[0], b[1] - a[1]) < 0.001) continue;
+        const length = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        if (length < 0.001) continue;
         // Draw the route 0.14 m above the asphalt.
         const height = (n: number) => roadBaseHeight(f, n) + ASPHALT_OFFSET + 0.14;
         const segment: Segment = { a, b, h0: height(i - 1), h1: height(i), width: f.style.width, hidden: f.model?.road?.surfaceHidden === true,
-          ...(nodes ? { nodes: [nodes[i - 1], nodes[i]] } : {}) };
+          incline: junctionIncline(f, i, length),
+          ...(nodes ? { osm: { pair: pairKey(nodes[i - 1], nodes[i]), from: f.geometry.coordinates[i - 1], to: f.geometry.coordinates[i] } } : {}) };
+        if (segment.incline) {
+          const direction = unit(a, b);
+          for (const t of segment.incline) {
+            if (t <= 0 || t >= 1) continue;
+            const x = a[0] + t * (b[0] - a[0]), y = a[1] + t * (b[1] - a[1]);
+            const key = Math.floor(x / CELL) + ":" + Math.floor(y / CELL);
+            const bends = this.gradeChanges.get(key) ?? [];
+            bends.push({ x, y, direction, width: segment.width });
+            this.gradeChanges.set(key, bends);
+          }
+        }
         const x0 = Math.floor((Math.min(a[0], b[0]) - MATCH_DISTANCE) / CELL), x1 = Math.floor((Math.max(a[0], b[0]) + MATCH_DISTANCE) / CELL);
         const y0 = Math.floor((Math.min(a[1], b[1]) - MATCH_DISTANCE) / CELL), y1 = Math.floor((Math.max(a[1], b[1]) + MATCH_DISTANCE) / CELL);
-        if ((x1 - x0 + 1) * (y1 - y0 + 1) > 256) { this.incomplete = true; continue; }
-        for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) {
-          if (++memberships > 500000) { this.incomplete = true; break outer; }
-          const key = `${x}:${y}`, bucket = this.cells.get(key) ?? [];
-          bucket.push(segment); this.cells.set(key, bucket);
+        const columns = x1 - x0 + 1, rows = y1 - y0 + 1;
+        if (Math.max(columns, rows) > MAX_ROAD_CELLS) { this.incomplete = true; break outer; }
+        const wideBounds = columns * rows > MAX_ROAD_CELLS;
+        let cells = 0;
+        for (let x = x0; x <= x1; x++) {
+          const [bottom, top] = wideBounds && a[0] !== b[0]
+            ? roadRowsInColumn(a, b, x) : [y0, y1];
+          cells += top - bottom + 1;
+          if (cells > MAX_ROAD_CELLS) { this.incomplete = true; break outer; }
+          for (let y = bottom; y <= top; y++) {
+            if (++memberships > 500000) { this.incomplete = true; break outer; }
+            const key = `${x}:${y}`, bucket = this.cells.get(key) ?? [];
+            bucket.push(segment); this.cells.set(key, bucket);
+          }
         }
       }
     }
+  }
+  /** A five-decimal polyline can put two consecutive vertices on opposite sides
+   * of a straight centreline. Only restore a mapped vertex when an annotated
+   * edge reproduces two consecutive input coordinates at their original precision. */
+  private recoverRoundedVertices(route: RouteData, pairs: ReadonlySet<string>): readonly Position[] {
+    const path = route.positions;
+    if (route.coordinatePrecision !== 5 || !pairs.size) return path;
+    const matches = (mapped: Position, encoded: Position) =>
+      Math.round(mapped[0] * 1e5) / 1e5 === encoded[0] && Math.round(mapped[1] * 1e5) / 1e5 === encoded[1];
+    let remainingChecks = MAX_PRECISION_CHECKS;
+    return path.map((point, index) => {
+      if (index === 0 || index === path.length - 1 || remainingChecks <= 0) return point;
+      const [x, y] = this.frame.project(point);
+      const bucket = this.cells.get(Math.floor(x / CELL) + ":" + Math.floor(y / CELL));
+      if (!bucket || bucket.length > MAX_POINT_CHECKS || (remainingChecks -= bucket.length) < 0) return point;
+      let match: Position | undefined;
+      const previous = path[index - 1], next = path[index + 1];
+      for (const { osm } of bucket) {
+        if (!osm || !pairs.has(osm.pair)) continue;
+        // A sub-metre edge may collapse to a single encoded point. Its two
+        // ends cannot identify which side of that point the route travelled.
+        const from = matches(osm.from, point), to = matches(osm.to, point);
+        if (from && to) return point;
+        if (!from && !to) continue;
+        const adjacent = from ? osm.to : osm.from;
+        if (!matches(adjacent, previous) && !matches(adjacent, next)) continue;
+        const candidate = from ? osm.from : osm.to;
+        if (match && (match[0] !== candidate[0] || match[1] !== candidate[1])) return point;
+        match = candidate;
+      }
+      return match ?? point;
+    });
+  }
+  private sampleLandings(positions: Position[], remaining: number) {
+    const result = [positions[0]];
+    let a = this.frame.project(positions[0]), checks = 0;
+    for (let i = 1; i < positions.length; i++) {
+      const b = this.frame.project(positions[i]), dx = b[0] - a[0], dy = b[1] - a[1], length = Math.hypot(dx, dy);
+      const cuts: number[] = [];
+      const x0 = Math.floor((Math.min(a[0], b[0]) - MATCH_DISTANCE) / CELL);
+      const x1 = Math.floor((Math.max(a[0], b[0]) + MATCH_DISTANCE) / CELL);
+      const y0 = Math.floor((Math.min(a[1], b[1]) - MATCH_DISTANCE) / CELL);
+      const y1 = Math.floor((Math.max(a[1], b[1]) + MATCH_DISTANCE) / CELL);
+      if (remaining && length > .01 && checks < MAX_CHECKS && (x1 - x0 + 1) * (y1 - y0 + 1) <= 16) {
+        for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) {
+          const bends = this.gradeChanges.get(x + ":" + y);
+          if (!bends || bends.length > MAX_POINT_CHECKS || (checks += bends.length) > MAX_CHECKS) continue;
+          for (const bend of bends) {
+            const [ex, ey] = bend.direction, along = dx * ex + dy * ey;
+            if (Math.abs(along) < .866 * length) continue;
+            const rx = bend.x - a[0], ry = bend.y - a[1], t = (rx * ex + ry * ey) / along;
+            if (t * length <= .01 || (1 - t) * length <= .01) continue;
+            const offset = Math.hypot(dx * t - rx, dy * t - ry);
+            if (offset <= Math.min(MATCH_DISTANCE, bend.width / 2)) cuts.push(t);
+          }
+        }
+      }
+      cuts.sort((left, right) => left - right);
+      let last = 0;
+      for (const t of cuts) {
+        if (!remaining || (t - last) * length <= .01) continue;
+        result.push(this.frame.unproject(a[0] + dx * t, a[1] + dy * t));
+        last = t; remaining--;
+      }
+      result.push(positions[i]); a = b;
+    }
+    return result;
   }
   resolve(route: RouteData): RouteData {
     if (route.positions.length > MAX_POINTS) throw new Error("Route surface matching supports at most 10,000 points; split longer routes first.");
@@ -93,9 +215,11 @@ export class RoadSurfaceIndex {
         segmentStates: Array.from({ length: route.positions.length - 1 }, () => "limited"),
         surfaceMatch: { matched: 0, unknown: route.positions.length, ambiguous: 0, truncated: true } };
     }
-    // Keep all original route vertices, including turns.
-    let remaining = MAX_POINTS - route.positions.length;
-    const lengths = route.positions.slice(1).map((p, i) => distance(route.positions[i], p));
+    // Match consecutive route nodes in either order. Keep all original turns and endpoints.
+    const pairs = new Set((route.nodePairs ?? []).map(([a, b]) => pairKey(a, b)));
+    const path = this.recoverRoundedVertices(route, pairs);
+    let remaining = MAX_POINTS - path.length;
+    const lengths = path.slice(1).map((p, i) => distance(path[i], p));
     // Aim for gaps of at most 10 m. Increase the spacing only to stay within the point limit.
     const insertions = (step: number) => lengths.reduce((total, length) => total + Math.max(0, Math.ceil(length / step) - 1), 0);
     let step = 10;
@@ -107,17 +231,18 @@ export class RoadSurfaceIndex {
       }
       step = high;
     }
-    const positions: Position[] = [route.positions[0]];
-    for (let i = 1; i < route.positions.length; i++) {
-      const a = route.positions[i - 1], b = route.positions[i];
+    let positions: Position[] = [path[0]];
+    for (let i = 1; i < path.length; i++) {
+      const a = path[i - 1], b = path[i];
       const parts = Math.min(remaining, Math.max(0, Math.ceil(lengths[i - 1] / step) - 1)) + 1;
       for (let j = 1; j < parts; j++) positions.push([a[0] + (b[0] - a[0]) * j / parts, a[1] + (b[1] - a[1]) * j / parts]);
       remaining -= parts - 1;
       positions.push(b);
     }
+    // Sample the exact transition onto a landing. A straight chord between two ordinary
+    // 10 m height samples can otherwise dip through the convex crest of an approach.
+    if (this.gradeChanges.size && remaining > 0) positions = this.sampleLandings(positions, remaining);
     const points = positions.map(this.frame.project);
-    // Match consecutive route nodes in either order. Vertex order does not determine traffic direction.
-    const pairs = new Set((route.nodePairs ?? []).map(([a, b]) => pairKey(a, b)));
     const elevations: number[] = [], widths: number[] = [];
     const states: ("matched" | "hidden" | "unknown" | "ambiguous" | "limited")[] = [];
     const selected: (Segment | undefined)[] = [];
@@ -139,8 +264,8 @@ export class RoadSurfaceIndex {
         const d = Math.hypot(p[0] - s.a[0] - t * dx, p[1] - s.a[1] - t * dy);
         const width = Math.min(3, s.width - 2 * d - 0.4);
         if (d > MATCH_DISTANCE || width < 0.4) continue;
-        const exact = !!s.nodes && pairs.has(pairKey(s.nodes[0], s.nodes[1]));
-        candidates.push({ height: s.h0 + (s.h1 - s.h0) * t, width, distance: d, exact, score: d + (1 - alignment) * 2 - (exact ? 10 : 0), segment: s });
+        const exact = !!s.osm && pairs.has(s.osm.pair);
+        candidates.push({ height: s.h0 + (s.h1 - s.h0) * gradeFraction(t, s.incline), width, distance: d, exact, score: d + (1 - alignment) * 2 - (exact ? 10 : 0), segment: s });
       }
       candidates.sort((a, b) => a.score - b.score);
       const best = candidates[0];
@@ -167,7 +292,9 @@ export class RoadSurfaceIndex {
       return [selected[i], selected[i + 1]].some(s => s && Math.min(s.h0, s.h1) - 0.25 <= Math.min(elevations[i], elevations[i + 1]) && Math.max(s.h0, s.h1) + 0.25 >= Math.max(elevations[i], elevations[i + 1])) ? "surface" : "transition";
     });
     // Check between samples for hidden roads or changes in height. Hide edges we cannot finish checking.
-    const exact = (s: Segment) => !!s.nodes && pairs.has(pairKey(s.nodes[0], s.nodes[1]));
+    let buildingChecks = 0;
+    const spendBuilding = (n: number) => (buildingChecks += n) <= MAX_CHECKS;
+    const exact = (s: Segment) => !!s.osm && pairs.has(s.osm.pair);
     for (let i = 0; i < segmentStates.length; i++) {
       if (segmentStates[i] !== "surface" && segmentStates[i] !== "unknown") continue;
       const a = points[i], b = points[i + 1];
@@ -175,9 +302,18 @@ export class RoadSurfaceIndex {
       const y0 = Math.floor(Math.min(a[1], b[1]) / CELL), y1 = Math.floor(Math.max(a[1], b[1]) / CELL);
       if ((x1 - x0 + 1) * (y1 - y0 + 1) > 256) { segmentStates[i] = "limited"; truncated = true; continue; }
       const candidates = new Set<Segment>();
+      const solids = new Set<BuildingVolume>();
       let limited = false;
       scan: for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) {
-        const bucket = this.cells.get(`${x}:${y}`) ?? [];
+        const key = `${x}:${y}`;
+        if (segmentStates[i] === "surface") {
+          const buildings = this.buildings.get(key);
+          if (buildings) {
+            if (!spendBuilding(buildings.length)) { limited = true; break scan; }
+            for (const building of buildings) solids.add(building);
+          }
+        }
+        const bucket = this.cells.get(key) ?? [];
         if (bucket.length > MAX_POINT_CHECKS || checks + bucket.length > MAX_CHECKS) { limited = true; break scan; }
         checks += bucket.length;
         bucket.forEach(s => candidates.add(s));
@@ -204,6 +340,18 @@ export class RoadSurfaceIndex {
         break;
       }
       if (limited) { segmentStates[i] = "limited"; truncated = true; }
+      if (segmentStates[i] === "surface" && (solids.size || this.largeBuildings.length)) {
+        for (const building of this.largeBuildings) solids.add(building);
+        const eye = (elevation: number) => Math.max(-1000, Math.min(1000, elevation)) + 1.8;
+        for (const volume of solids) {
+          const conflict = blockedByBuilding(volume, a, b, eye(elevations[i]), eye(elevations[i + 1]), spendBuilding);
+          if (conflict) {
+            segmentStates[i] = conflict;
+            if (conflict === "limited") truncated = true;
+            break;
+          }
+        }
+      }
     }
     const segmentMask = segmentStates.map(state => state === "surface" || state === "unknown");
     return { ...route, positions, elevations, widths, segmentMask, segmentStates,

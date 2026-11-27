@@ -85,6 +85,10 @@ export function featureExtent(f: GeoFeature, e = geometryExtent(f.geometry)): Ex
     metres = Math.max(metres, f.style.radius * 1.7);
   } else if (f.model?.kind === "tree") {
     metres = Math.max(metres, f.style.height * 0.5);
+  } else if (f.model?.kind === "batched") {
+    // A joined ribbon can extend up to 2.5 half-widths at a bend, including after a style edit.
+    const join = f.geometry.type === "LineString" ? f.style.width * 1.25 : 0;
+    metres = Math.max(metres, join, f.model.boundsPadding ?? 0);
   } else if (f.model?.kind === "park") {
     metres = Math.max(metres, 4); // Tree crowns can extend past the park boundary.
   }

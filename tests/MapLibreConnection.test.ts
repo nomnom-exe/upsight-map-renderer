@@ -47,7 +47,11 @@ const mocks = vi.hoisted(() => {
     remove: vi.fn(),
     triggerRepaint: vi.fn(),
     setCenterClampedToGround: vi.fn(),
-    calculateCameraOptionsFromTo: vi.fn(() => ({ elevation: 0, pitch: 84.8 })),
+    getCenterClampedToGround: vi.fn(() => true),
+    fitBounds: vi.fn(),
+    getZoom: vi.fn(() => 17),
+    getPitch: vi.fn(() => 45),
+    calculateCameraOptionsFromTo: vi.fn(() => ({ center: [103.85, 1.43], elevation: 0, zoom: 22, pitch: 84.8, bearing: 90 })),
     jumpTo: vi.fn(),
   };
   const instances: {
@@ -143,6 +147,29 @@ async function connect() {
   return pending;
 }
 
+it("aims at an absolute vehicle elevation while preserving zoom, then returns to ground for overview", async () => {
+  const c = await connect(), view = { center: [103.9056, 1.4112] as const, zoom: 20, pitch: 65 };
+  try {
+    c.camera.setView(view, 8);
+    expect(mocks.map.setCenterClampedToGround).toHaveBeenLastCalledWith(false);
+    expect(mocks.map.jumpTo).toHaveBeenLastCalledWith({ ...view, elevation: 8 });
+    c.camera.setView(view, 0);
+    expect(mocks.map.setCenterClampedToGround).toHaveBeenLastCalledWith(false);
+    expect(mocks.map.jumpTo).toHaveBeenLastCalledWith({ ...view, elevation: 0 });
+    c.camera.setView(view, 2400);
+    expect(mocks.map.jumpTo).toHaveBeenLastCalledWith({ ...view, elevation: 1000 });
+    c.camera.setView(view, Infinity);
+    expect(mocks.map.jumpTo).toHaveBeenCalledTimes(3);
+    c.camera.setView(view);
+    expect(mocks.map.setCenterClampedToGround).toHaveBeenLastCalledWith(true);
+    expect(mocks.map.jumpTo).toHaveBeenLastCalledWith({ ...view, elevation: 0 });
+    mocks.map.getCenterClampedToGround.mockReturnValueOnce(false);
+    c.camera.fitBounds({ west: 103.9, east: 103.91, south: 1.41, north: 1.42 });
+    expect(mocks.map.jumpTo).toHaveBeenLastCalledWith({ center: undefined, elevation: 0 });
+    expect(mocks.map.fitBounds).toHaveBeenCalledOnce();
+  } finally { c.dispose(); }
+});
+
 it("mounts Babylon above interleaved road layers, below labels, and disables native buildings", async () => {
   const connection = await connect();
   const handle = connection.attach(new SceneStore(), {});
@@ -213,6 +240,21 @@ it("cancels startup without retaining a map or its listeners", async () => {
   expect(mocks.events.get("style.load")?.size).toBe(0);
 });
 
+it("moves the first-person target without emitting zoom and pitch changes for numerical drift", async () => {
+  const connection = await connect();
+  try {
+    const view = { center: [103.943876, 1.368593], elevation: 4.2, zoom: 21.4523403, pitch: 84.8572003, bearing: 121 };
+    mocks.map.getZoom.mockReturnValueOnce(21.45234).mockReturnValueOnce(20);
+    mocks.map.getPitch.mockReturnValueOnce(84.8572).mockReturnValueOnce(65);
+    mocks.map.calculateCameraOptionsFromTo.mockReturnValueOnce({ ...view }).mockReturnValueOnce({ ...view });
+    connection.camera.firstPerson([103.9438, 1.3686], 121, 4.2);
+    expect(mocks.map.jumpTo).toHaveBeenLastCalledWith({ ...view, zoom: 21.45234, pitch: 84.8572 });
+    // Switching from a chase view or resizing the canvas still applies the exact requested scale.
+    connection.camera.firstPerson([103.9438, 1.3686], 121, 4.2);
+    expect(mocks.map.jumpTo).toHaveBeenLastCalledWith(view);
+  } finally { connection.dispose(); }
+});
+
 it("keeps the first-person target near the vehicle rather than moving city loading to the horizon", async () => {
   const connection = await connect();
   const position: [number, number] = [103.85, 1.43];
@@ -227,6 +269,7 @@ it("keeps the first-person target near the vehicle rather than moving city loadi
     expect(to.lng).toBeGreaterThan(position[0]);
     expect(to.lat).toBeCloseTo(position[1], 6);
     expect(mocks.map.jumpTo).toHaveBeenCalledWith({
+      center: [103.85, 1.43], bearing: 90, zoom: 22,
       elevation: 0,
       pitch: 84.8,
     });

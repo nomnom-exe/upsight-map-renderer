@@ -39,6 +39,8 @@ export interface VehiclePose {
   elevation?: number;
 }
 export interface RendererOptions {
+  /** Stateless application mesh builders. Import these same builders in the host's geometry worker. */
+  geometryBuilders?: readonly import("./batchedGeometry.js").BatchedGeometryBuilder[];
   /** Create a worker that works with the host bundler and security policy. Return null to build one batch at a time on the main thread. */
   createGeometryWorker?: () => Worker | null;
   /** Return the GLB bytes for an asset ID. The host chooses where to load them from. */

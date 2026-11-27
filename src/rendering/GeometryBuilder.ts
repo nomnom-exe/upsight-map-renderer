@@ -5,6 +5,7 @@
  * @description Uses a worker when available and schedules builds on the main thread otherwise.
  */
 
+import type { BatchedGeometryBuilder } from "./batchedGeometry.js";
 import { buildGeometry, type MeshData } from "./geometry.js";
 import type { GeoFeature, Position } from "../geo/types.js";
 import { isValidatedFeature } from "../geo/validation.js";
@@ -36,8 +37,8 @@ interface CachedBuild {
   bytes: number;
 }
 export type BuildResponse =
-  | ({ id: number } & BuildResult)
-  | { id: number; error: string };
+  | ({ id: number; batchedGeometry?: boolean } & BuildResult)
+  | { id: number; error: string; missingBuilder?: boolean; batchedGeometry?: boolean };
 export interface GeometryWorker {
   postMessage(value: BuildRequest): void;
   onmessage: ((event: MessageEvent<BuildResponse>) => void) | null;
@@ -53,14 +54,30 @@ export class GeometryBuilder {
   private cache = new Map<string, CachedBuild>();
   private cacheSize = 0;
   private signatures = new WeakMap<GeoFeature, string>();
-  constructor(private worker: GeometryWorker | null, private cacheLimit = 16 * 1024 * 1024) {
+  constructor(
+    private worker: GeometryWorker | null,
+    private cacheLimit = 16 * 1024 * 1024,
+    private readonly builders?: ReadonlyMap<string, BatchedGeometryBuilder>,
+    private readonly report?: (message: string) => void,
+  ) {
     if (worker) {
       worker.onmessage = ({ data }) => {
         const job = this.active;
-        if (!job || job.id !== data.id) return;
+        if (this.worker !== worker || !job || job.id !== data.id) return;
+        // An old worker can report success with no geometry for an unfamiliar recipe.
+        const mismatch = !data.batchedGeometry || ("error" in data && data.missingBuilder);
+        if (mismatch && this.builders?.size && job.request.features.some(f => f.model?.kind === "batched")) {
+          worker.terminate();
+          this.worker = null;
+          this.active = undefined;
+          this.report?.("Geometry worker lacks the registered builders. Using the main-thread fallback.");
+          this.pump();
+          return;
+        }
         this.complete(job, data);
       };
       worker.onerror = () => {
+        if (this.worker !== worker) return;
         worker.terminate();
         this.worker = null;
         this.active = undefined;
@@ -169,7 +186,7 @@ export class GeometryBuilder {
       job.timer = setTimeout(() => {
         const start = performance.now(), request = job.request, keys = new Map(request.keys);
         try {
-          const data = buildGeometry(request.features, request.origin, (key) => keys.get(key)!, request.detail);
+          const data = buildGeometry(request.features, request.origin, (key) => keys.get(key)!, request.detail, this.builders);
           this.complete(job, { id: job.id, data, buildMs: performance.now() - start });
         } catch (error) { this.complete(job, { id: job.id, error: String(error) }); }
       }, 0);

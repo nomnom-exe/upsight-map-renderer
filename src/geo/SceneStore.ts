@@ -87,6 +87,8 @@ export class SceneStore {
       readOnlyIds?: readonly string[];
       /** Reserve these source IDs before loading saved edits. */
       readOnlySources?: readonly string[];
+      /** Migrate host-owned recipes from a saved scenario before normal feature and ID validation. */
+      migrateImportedFeature?: (feature: unknown) => unknown;
       resolveOverride?: (
         base: GeoFeature | undefined,
         override: GeoFeature,
@@ -552,7 +554,8 @@ export class SceneStore {
         next.has(row[0])
       )
         throw new Error("Invalid scenario entry.");
-      const f = row[1] === null ? null : validateFeature(row[1]);
+      const migrate = this.options.migrateImportedFeature;
+      const f = row[1] === null ? null : validateFeature(migrate ? migrate(row[1]) as GeoFeature : row[1]);
       if (f && f.id !== row[0]) throw new Error("Scenario ID mismatch.");
       next.set(row[0], f);
     }

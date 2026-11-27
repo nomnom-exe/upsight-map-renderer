@@ -1,5 +1,6 @@
 /** @file geo/RouteSurfaceResolver.ts @brief Match routes to roads in a worker when one is available. @author Norman */
 import { RoadSurfaceIndex } from "./routeSurface.js";
+import { isRouteBuilding } from "./routeBuilding.js";
 import type { GeoFeature, Position, RouteData } from "./types.js";
 export interface SurfaceRequest { id: number; revision: number; origin: Position; roads?: readonly GeoFeature[]; route: RouteData }
 export type SurfaceResponse = { id: number; route: RouteData } | { id: number; error: string };
@@ -42,8 +43,8 @@ export class RouteSurfaceResolver {
   }
   setRoads(roads: readonly GeoFeature[], origin: Position) {
     if (this.disposed) return;
-    // Skip provider metadata when copying roads to the worker. Matching uses geometry, model settings and style.
-    this.roads = roads.filter(f => f.model?.kind === "road" && f.layer === "roads")
+    // Filter reviewed buildings before stripping provider metadata for the worker.
+    this.roads = roads.filter(f => (f.model?.kind === "road" && f.layer === "roads") || isRouteBuilding(f))
       .map(f => ({ ...f, properties: {} }));
     this.origin = origin; this.revision++;
     this.cancel();
@@ -59,7 +60,9 @@ export class RouteSurfaceResolver {
     const job = this.queued; this.queued = undefined;
     if (!this.worker) {
       // Without a worker, match small scenes locally. Leave larger routes unresolved so the map stays responsive.
-      const vertices = this.roads.reduce((n, f) => n + (f.geometry.type === "LineString" ? f.geometry.coordinates.length : 0), 0);
+      const vertices = this.roads.reduce((n, f) => n + (f.geometry.type === "Polygon"
+        ? f.geometry.coordinates.reduce((count, ring) => count + ring.length, 0)
+        : f.geometry.type === "LineString" ? f.geometry.coordinates.length : 0), 0);
       let result = unresolved(job.route);
       if (vertices <= 2000 && job.route.positions.length <= 2000) {
         try { result = new RoadSurfaceIndex(this.roads, this.origin).resolve(job.route); }

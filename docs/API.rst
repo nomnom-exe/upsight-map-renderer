@@ -379,8 +379,9 @@ Pass it to ``BabylonRenderer`` and optionally to
 ``new MapControls(canvas, camera, onPick, onInteract)``. Give the canvas an explicit
 CSS size, ``tabIndex = 0`` and ``touch-action: none``.
 
-Both camera paths expose ``setView({ center, zoom, pitch, bearing })`` with
-partial updates, ``firstPerson(center, bearing, surfaceElevation?)``,
+Both camera paths expose ``setView({ center, zoom, pitch, bearing }, targetElevation?)`` with
+partial updates. The optional target elevation is measured in metres above the scene reference level.
+Omitting it restores ground-level framing. Both cameras also expose ``firstPerson(center, bearing, surfaceElevation?)``,
 ``fitBounds(bounds)``, ``pan(fromX, fromY, toX, toY)``,
 ``zoomAt(delta, x?, y?)``, ``project``, ``screenToGround``, ``snapshot`` and
 ``subscribe``. ``firstPerson`` sets the view once; the host supplies updated
@@ -570,6 +571,11 @@ Routes and vehicle playback
 ``RouteData`` contains ``positions``, ``durationSeconds``, ``distanceMetres`` and
 ``source``. Optional node IDs/pairs, elevations, widths and segment masks retain
 road evidence. The host obtains this record from its routing service.
+Set ``coordinatePrecision`` to 5 or 6 when the source uses an encoded polyline.
+For five-decimal geometry, the surface matcher can recover a rounded interior
+vertex from an annotated road edge when its two endpoints reproduce adjacent
+route coordinates at the supplied precision. Conflicting matches keep the
+input vertex. The first and last positions always keep their supplied coordinates.
 
 * ``routeFeature(route, routeId?)`` returns a validated scene feature. It does
   not fetch or calculate the route. Add it as provider data or a scenario edit,
@@ -640,6 +646,56 @@ The host handles feed connections and routing integration.
 
 Source: `labels <https://github.com/nomnom-exe/upsight-map-renderer/blob/main/src/rendering/LabelLayer.ts>`_,
 `live event contract <https://github.com/nomnom-exe/upsight-map-renderer/blob/main/src/geo/LiveEventLayer.ts>`_.
+
+Batched geometry builders
+-------------------------
+
+Use a batched builder for static application geometry that can share the city
+material. The renderer builds features together per geographic cell, selects
+near or far detail, transfers typed buffers from the worker, and owns picking,
+upload limits and cache eviction. Features carry a recipe ID and scalar data.
+Builder code lives in trusted application modules.
+
+.. code-block:: ts
+
+   import type { BatchedGeometryBuilder } from '@upsight/map-renderer/rendering/batchedGeometry';
+   export const builders: readonly BatchedGeometryBuilder[] = [{
+     id: 'survey-marker',
+     build(feature, { writer, project, detail }) {
+       if (feature.geometry.type !== 'Point') return;
+       const [x, z] = project(feature.geometry.coordinates);
+       writer.box(x, feature.style.elevation, z, 1, detail ? 2 : 1, 1, [0.7, 0.4, 0.2]);
+     },
+   }];
+
+Register those builders with the renderer and import the same module in the
+host's worker entry. Bundle it as a module worker using the application's
+existing worker pipeline.
+
+.. code-block:: ts
+
+   // App renderer options
+   { geometryBuilders: builders, createGeometryWorker: () =>
+       new Worker(new URL('./appGeometry.worker.ts', import.meta.url), { type: 'module' }) }
+
+   // appGeometry.worker.ts
+   import { installGeometryWorker } from '@upsight/map-renderer/rendering/geometryWorker';
+   import { builders } from './builders';
+   installGeometryWorker(self, builders);
+
+Set the feature's model to ``{ kind: 'batched', rendererId: 'survey-marker' }``.
+Optional ``boundsPadding`` (0–1000 metres) covers geometry extending beyond
+the source coordinates and normal style dimensions. Line extents include the
+editable ribbon join width. Put recipe-specific inputs
+in validated feature properties. Builders append to the supplied writer and
+must produce the same result for the same feature and detail level. The writer
+already carries the current feature's picking key and applies point heading.
+The SDK validates unique builder IDs at setup. Missing registrations skip only
+the affected features and report through ``onError``. Applications supplying
+builders without a worker factory use the paced main-thread fallback. A stale
+worker or missing worker-side registration also falls back and retries the batch.
+Hosts migrating saved recipes may supply ``migrateImportedFeature`` to
+``SceneStore``; migrated scenario entries undergo ordinary feature validation.
 
 Custom renderer extensions
 --------------------------

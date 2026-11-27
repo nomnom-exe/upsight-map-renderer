@@ -11,6 +11,7 @@ import { hash } from "../../geo/hash.js";
 import { MeshWriter, rgb, type V2 } from "./MeshWriter.js";
 import { building } from "./building.js";
 import { road } from "./road.js";
+import { MissingGeometryBuilder, type BatchedGeometryBuilder } from "../batchedGeometry.js";
 
 function inside([x, z]: V2, ring: readonly V2[]) {
   let result = false;
@@ -52,9 +53,11 @@ export function buildCityModels(
   origin: Position,
   keyOf: (id: string) => number,
   detail: 0 | 1,
+  builders?: ReadonlyMap<string, BatchedGeometryBuilder>,
 ) {
   const w = new MeshWriter(),
     frame = localFrame(origin);
+  const context = { writer: w, project: frame.project, detail };
   for (const f of features) {
     w.id = f.id;
     w.key = keyOf(f.id);
@@ -63,6 +66,16 @@ export function buildCityModels(
       g = f.geometry,
       kind = f.model!.kind,
       color = rgb(s.color);
+    if (kind === "batched") {
+      const builder = builders?.get(f.model!.rendererId!);
+      if (!builder) throw new MissingGeometryBuilder(f.model!.rendererId);
+      if (g.type === "Point" && f.model?.heading) {
+        const [x, z] = frame.project(g.coordinates);
+        w.pointTransform = { x, z, angle: f.model.heading * Math.PI / 180 };
+      }
+      builder.build(f, context);
+      continue;
+    }
     if (g.type === "Polygon") {
       const rings = g.coordinates.map((r) => r.map((p) => frame.project(p))),
         outer = rings[0];
@@ -103,11 +116,16 @@ export function buildCityModels(
         }
       }
     } else if (g.type === "LineString") {
-      const p = g.coordinates.map((v) => frame.project(v));
+      const mask = kind === "line" ? f.model?.line?.segmentMask : undefined;
+      // The ribbon discards masked edges before consuming their points. Avoid a Mercator
+      // projection for every off-window route vertex on each city-window refresh.
+      const skipped: V2 = [0, 0];
+      const p = g.coordinates.map((v, i) => mask && !mask[i - 1] && !mask[i] ? skipped : frame.project(v));
       if (kind === "road") {
         if (!f.model?.road?.surfaceHidden) road(w, p, f, detail);
+
       } else if (kind === "line") {
-        w.ribbon(p, f.model?.line?.widths ?? s.width, f.model?.line?.elevations ?? s.elevation, color, f.model?.line?.dashed ? 13 : 0, true, 0, f.model?.line?.segmentMask);
+        w.ribbon(p, f.model?.line?.widths ?? s.width, f.model?.line?.elevations ?? s.elevation, color, f.model?.line?.dashed ? 13 : 0, true, 0, f.model?.line?.segmentMask, 0, f.layer === "route");
       }
     } else {
       const [x, z] = frame.project(g.coordinates);

@@ -86,12 +86,13 @@ class HostCamera implements CameraView {
       ].map(([x, y]) => this.screenToGround(x, y)),
     };
   }
-  setView(view: Partial<MapView>) {
-    this.map.setCenterClampedToGround(true);
+  setView(view: Partial<MapView>, targetElevation?: number) {
+    if (targetElevation !== undefined && !Number.isFinite(targetElevation)) return;
+    this.map.setCenterClampedToGround(targetElevation === undefined);
     this.map.jumpTo({
       ...view,
       center: view.center ? [...view.center] : undefined,
-      elevation: 0,
+      elevation: Math.max(-1000, Math.min(1000, targetElevation ?? 0)),
     });
   }
   firstPerson(center: Position, bearing: number, surfaceElevation = 0) {
@@ -104,14 +105,16 @@ class HostCamera implements CameraView {
       Math.cos(bearing * RAD) * 20,
     );
     this.map.setCenterClampedToGround(false);
-    this.map.jumpTo(
-      this.map.calculateCameraOptionsFromTo(
-        new LngLat(...center),
-        elevation + 1.8,
-        new LngLat(...target),
-        elevation,
-      ),
+    const view = this.map.calculateCameraOptionsFromTo(
+      new LngLat(...center), elevation + 1.8, new LngLat(...target), elevation,
     );
+    // Moving the fixed 20 m rig changes its Mercator scale slightly with latitude.
+    // MapLibre reevaluates the entire style on a zoom event. Keep the current scale
+    // for differences below 1.4 mm of camera range and still apply actual resizes.
+    const zoom = this.map.getZoom(), pitch = this.map.getPitch();
+    if (view.zoom !== undefined && Math.abs(view.zoom - zoom) < 0.0001) view.zoom = zoom;
+    if (view.pitch !== undefined && Math.abs(view.pitch - pitch) < 0.0001) view.pitch = pitch;
+    this.map.jumpTo(view);
   }
   pan(fromX: number, fromY: number, toX: number, toY: number) {
     this.map.panBy([fromX - toX, fromY - toY], { duration: 0 });
@@ -127,6 +130,8 @@ class HostCamera implements CameraView {
     });
   }
   fitBounds(b: Extent) {
+    // Bounds describe a ground-level overview, including after an elevated follow view.
+    if (!this.map.getCenterClampedToGround()) this.setView({});
     this.map.fitBounds(
       [
         [b.west, b.south],

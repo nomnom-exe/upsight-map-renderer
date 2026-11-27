@@ -36,6 +36,11 @@ function featureCost(f: GeoFeature) {
 }
 /** Each Mercator cell spans about 600 metres at the equator and less near the poles. */
 export class BatchIndex {
+  private warned = new Set<string>();
+  constructor(
+    private readonly builders: ReadonlyMap<string, unknown> = new Map(),
+    private readonly report?: (message: string) => void,
+  ) {}
   readonly batches = new Map<string, Batch>();
   readonly spatial = new SpatialIndex();
   private membership = new Map<string, string>();
@@ -65,6 +70,14 @@ export class BatchIndex {
       }
       const f = store.get(id);
       if (!f || usesModelAsset(f) || f.model?.kind === "label" || f.model?.kind === "custom") continue;
+      if (f.model?.kind === "batched" && !this.builders.has(f.model.rendererId!)) {
+        const id = f.model.rendererId!;
+        if (!this.warned.has(id)) {
+          this.warned.add(id);
+          this.report?.(`No registered geometry builder for ${id}.`);
+        }
+        continue;
+      }
       const e = this.boundsOf(f).raw,
         m = mercator([(e.west + e.east) / 2, (e.south + e.north) / 2]);
       const x = Math.floor(m[0] * GRID),

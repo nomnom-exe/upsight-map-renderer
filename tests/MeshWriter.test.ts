@@ -100,3 +100,30 @@ it.each(([[], [[]], [[[0, 0], [1, 0], [2, 0]]]] as V2[][][]).map((rings) => ({ r
     expect(cached.finish().indices).toHaveLength(0);
   },
 );
+
+it("rounds only the exposed edge of sharp guide turns at the original route grade in both directions", () => {
+  const origin = [103.90418, 1.40514] as const, frame = localFrame(origin);
+  for (const side of [-1, 1]) for (const detail of [0, 1] as const) {
+    const points = [frame.unproject(-8, 0), origin, frame.unproject(0, side * 8)];
+    const feature: GeoFeature = { id: "guided-turn", label: "Guided turn", layer: "route", source: "routing",
+      geometry: { type: "LineString", coordinates: points }, properties: {},
+      style: { ...DEFAULT_STYLE, width: .9 }, model: { kind: "line",
+        line: { widths: [.9, .9, .9], elevations: [2, 3, 4], segmentMask: [true, true] } } };
+    const g = buildGeometry([feature], origin, () => 1, detail);
+    const corner: V2[] = [];
+    for (let i = 0; i < g.positions.length; i += 3) {
+      if (g.positions[i + 1] !== 3) continue;
+      corner.push([g.positions[i], g.positions[i + 2] * side]);
+    }
+    const outside = corner.filter(([x, z]) => x >= -.00001 && z <= .00001);
+    expect(outside.length).toBeGreaterThanOrEqual(5);
+    expect(outside.length).toBeLessThanOrEqual(6);
+    for (const p of outside) expect(Math.hypot(...p)).toBeCloseTo(.45, 5);
+    expect(corner.some(([x,z]) => Math.abs(x + .45) < .00001 && Math.abs(z - .45) < .00001)).toBe(true);
+    const gap = buildGeometry([{ ...feature, model: { kind: "line", line: {
+      ...feature.model!.line, segmentMask: [true, false] } } }], origin, () => 1, detail);
+    const atGap = Array.from(gap.positions).filter((_, i) => i % 3 === 0 && gap.positions[i + 1] === 3);
+    expect(atGap).toHaveLength(2);
+    expect(atGap.every(x => Math.abs(x) < .00001)).toBe(true);
+  }
+});

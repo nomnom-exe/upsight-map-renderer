@@ -218,19 +218,62 @@ function providerFixture(cacheBytes?: number) {
   const source: SourceInfo = { id: "test", label: "Test", status: "snapshot", attribution: "Test" };
   const store = new SceneStore(), worker = new DeferredWorker(), errors = vi.fn();
   store.replaceSource(source, [feature]);
+  const requestFrame = vi.fn();
   const renderer = new BabylonRenderer(canvas, camera, store,
     { createGeometryWorker: () => worker as unknown as Worker, onError: errors,
       quality: { ...qualityForDevice({ width: 1000, dpr: 1, coarse: false }),
         ...(cacheBytes === undefined ? {} : { cacheBytes }) } },
-    { context: {} as WebGL2RenderingContext, requestFrame: vi.fn() });
+    { context: {} as WebGL2RenderingContext, requestFrame });
   const settle = async () => {
     await Promise.resolve();
     renderer.render();
     await Promise.resolve();
     renderer.render();
   };
-  return { camera, feature, source, store, worker, renderer, errors, settle };
+  return { camera, feature, source, store, worker, renderer, errors, settle, requestFrame };
 }
+
+it("does not render stationary playback ticks while the vehicle is hidden", () => {
+  const { camera, renderer, requestFrame } = providerFixture();
+  const rendered = vi.fn();
+  const unsubscribe = renderer.subscribeFrame(rendered);
+  const pose = { position: camera.state.center, bearing: 0, visible: false };
+  // Service each vehicle update like an on-demand map host on a settled frame.
+  const tick = (value: typeof pose | null) => {
+    requestFrame.mockClear();
+    renderer.setVehicle(value);
+    if (requestFrame.mock.calls.length) renderer.render();
+  };
+  try {
+    for (let i = 0; i < 120; i++) {
+      pose.bearing = i;
+      tick(pose);
+    }
+    tick(null);
+    expect(rendered).not.toHaveBeenCalled();
+
+    pose.visible = true;
+    tick(pose);
+    pose.position = localFrame(pose.position).unproject(2, 0);
+    tick(pose);
+    // Hosts may edit and resubmit the same pose object.
+    pose.visible = false;
+    tick(pose);
+    expect(rendered).toHaveBeenCalledTimes(3);
+    tick(pose);
+    tick(null);
+    expect(rendered).toHaveBeenCalledTimes(3);
+
+    pose.visible = true;
+    tick(pose);
+    tick(null);
+    tick(null);
+    expect(rendered).toHaveBeenCalledTimes(5);
+  } finally {
+    unsubscribe();
+    renderer.dispose();
+  }
+});
 
 it("retries an individually oversized near mesh at far detail and keeps the result pickable", async () => {
   const { camera, feature, source, store, worker, renderer, errors, settle } = providerFixture(8000);
@@ -297,6 +340,57 @@ it("reconsiders an over-budget city batch when its feature is selected", async (
   } finally { renderer.dispose(); }
 });
 
+it("draws the current, remasked guide while a city worker is occupied and hides newly invalid spans immediately", async () => {
+  const { feature, store, source, worker, renderer, settle, camera } = providerFixture();
+  const frame = localFrame(camera.state.center);
+  const path = [-45, -15, 15, 45].map(x => frame.unproject(x, 0));
+  const guide = (mask: boolean[]): GeoFeature => ({ ...feature, id: "test:journey", layer: "route",
+    geometry: { type: "LineString", coordinates: path },
+    style: { ...DEFAULT_STYLE, width: 1.5, elevation: .4 },
+    model: { kind: "line", line: { elevations: [.4, .4, .4, .4], segmentMask: mask } } });
+  const pick = (x: number) => {
+    const pt = renderer.project(frame.unproject(x, 0), .4)!;
+    return renderer.pick(pt.x, pt.y);
+  };
+  try {
+    store.replaceSource(source, [guide([true, true, false])]);
+    renderer.render(); worker.finish(); await settle();
+    expect(pick(0)).toBe("test:journey");
+    // The city load is still in the worker when the new surface mask arrives.
+    store.replaceSource(source, [guide([true, true, false]), { ...feature, id: "test:city",
+      geometry: { type: "Point", coordinates: frame.unproject(0, 30) }, model: { kind: "tree" } }]);
+    renderer.render();
+    const requests = worker.messages.length;
+    store.replaceSource(source, [guide([false, true, true])]);
+    renderer.render();
+    expect(pick(0)).toBe("test:journey"); // The unchanged guide never vanishes between versions.
+    expect(pick(-30)).toBeNull(); // The former window can no longer certify this edge.
+    expect(pick(30)).toBe("test:journey");
+    expect(worker.messages.length).toBe(requests);
+    store.replaceSource(source, []); renderer.render();
+    expect(pick(0)).toBeNull();
+  } finally { renderer.dispose(); }
+});
+
+it("leaves long fully visible guide replacements on the worker", async () => {
+  const { feature, store, source, worker, renderer, settle, camera } = providerFixture();
+  const frame = localFrame(camera.state.center), edgeCount = 769;
+  const route = (y: number): GeoFeature => ({ ...feature, id: "test:long-guide", layer: "route",
+    geometry: { type: "LineString", coordinates: Array.from({ length: edgeCount + 1 }, (_, i) =>
+      frame.unproject((i - 380) / 8, 0)) }, style: { ...DEFAULT_STYLE, width: .9, elevation: y },
+    model: { kind: "line", line: { segmentMask: Array<boolean>(edgeCount).fill(true) } } });
+  try {
+    store.replaceSource(source, [route(.4)]); renderer.render();
+    worker.finish(); await settle();
+    expect(renderer.pick(400, 300)).toBe("test:long-guide");
+    store.replaceSource(source, [route(4.4)]); renderer.render();
+    expect(worker.messages).toHaveLength(2);
+    expect(renderer.pick(400, 300)).toBeNull();
+    worker.finish(); await settle();
+    expect(renderer.pick(400, 300)).toBe("test:long-guide");
+  } finally { renderer.dispose(); }
+});
+
 it("discards obsolete results and sends the current view after only the already-running build", async () => {
   const { camera, feature, source, store, worker, renderer, errors, settle } = providerFixture();
   try {
@@ -322,5 +416,35 @@ it("discards obsolete results and sends the current view after only the already-
     await settle();
     expect(renderer.pick(400, 300)).toBe(feature.id);
     expect(errors).not.toHaveBeenCalled();
+  } finally { renderer.dispose(); }
+});
+
+it("requests another idle frame for a paused route that arrived while both upload slots were occupied", async () => {
+  vi.spyOn(performance, "now").mockReturnValue(1000);
+  const { camera, feature, source, store, worker, renderer, requestFrame } = providerFixture();
+  const f = localFrame(camera.state.center);
+  const ground: GeoFeature = { ...feature, id: "test:ground", layer: "landscape", model: { kind: "ground" } };
+  const guide: GeoFeature = { ...feature, id: "test:route", layer: "route", model: { kind: "line" },
+    style: { ...DEFAULT_STYLE, width: .9, elevation: .4 },
+    geometry: { type: "LineString", coordinates: [f.unproject(-20,25), f.unproject(20,25)] } };
+  try {
+    store.replaceSource(source, [feature, ground]);
+    renderer.render();
+    worker.finish(0); worker.finish(1); // Two finished meshes waiting for their next upload frame.
+    await Promise.resolve();
+    store.replaceSource(source, [feature, ground, guide]);
+    requestFrame.mockClear();
+    renderer.render();
+    expect(requestFrame).toHaveBeenCalled();
+    renderer.render();
+    expect(worker.messages[2].features.map(f => f.id)).toEqual([guide.id]);
+    worker.finish(2);
+    await Promise.resolve();
+    renderer.render();
+    const pixel = renderer.project(f.unproject(0,25), .4)!;
+    expect(renderer.pick(pixel.x, pixel.y)).toBe(guide.id);
+    requestFrame.mockClear();
+    renderer.render();
+    expect(requestFrame).not.toHaveBeenCalled();
   } finally { renderer.dispose(); }
 });

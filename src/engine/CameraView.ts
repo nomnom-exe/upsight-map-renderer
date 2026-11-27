@@ -24,7 +24,8 @@ export interface CameraView {
   resize(width: number, height: number, ratio?: number): void;
   project(p: Position, elevation?: number): { x: number; y: number } | null;
   screenToGround(x: number, y: number): Position | null;
-  setView(view: Partial<MapView>): void;
+  /** Aim at an absolute elevation in metres. Omitting it restores the ground-level view. */
+  setView(view: Partial<MapView>, targetElevation?: number): void;
   firstPerson(center: Position, bearing: number, surfaceElevation?: number): void;
   pan(fromX: number, fromY: number, toX: number, toY: number): void;
   zoomAt(delta: number, x?: number, y?: number): void;

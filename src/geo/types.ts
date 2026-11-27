@@ -33,6 +33,7 @@ export interface ModelStyle {
     | "park"
     | "ground"
     | "tree"
+    | "batched"
     | "charger"
     | "asset"
     | "label"
@@ -41,6 +42,8 @@ export interface ModelStyle {
   readonly replacement?: string;
   readonly rendererId?: string;
   readonly fontSize?: number;
+  /** Extra horizontal reach in metres beyond the source geometry for a batched builder's mesh. */
+  readonly boundsPadding?: number;
   readonly facade?: "glass" | "stone" | "brick";
   readonly family?:
     | "neutral"
@@ -72,6 +75,10 @@ export interface ModelStyle {
     /** Road heights in metres relative to the host's reference level. Values can be negative.
      * Add style.elevation minus 0.18 m to each height. An OSM layer number describes level order only. */
     readonly elevations?: readonly number[];
+    /** Along-road clearance in metres for markings and sidewalks at proved junctions; zero elsewhere. */
+    readonly junctionRadii?: readonly number[];
+    /** Motor approach inferred from a mapped bridge and connected roads. Taper its underside and level shared junctions. */
+    readonly estimatedApproach?: boolean;
     /** Optional OSM node IDs, one per road vertex in the same order. */
     readonly nodeIds?: readonly number[];
   };
@@ -143,6 +150,8 @@ export interface RouteData {
   readonly durationSeconds: number;
   readonly distanceMetres: number;
   readonly source: string;
+  /** Decimal precision of the original encoded geometry, when known. */
+  readonly coordinatePrecision?: 5 | 6;
   readonly nodeIds?: readonly number[];
   /** Pairs of consecutive OSM nodes on the same route leg. */
   readonly nodePairs?: readonly (readonly [number, number])[];

@@ -29,6 +29,7 @@ export class MapCamera implements CameraView {
   private height = 1;
   private ratio = 1;
   private eyeHeight: number | null = null;
+  private targetElevation = 0;
   private coordinates = new CameraFrame();
   private listeners = new Set<() => void>();
   private matrix = Matrix.Identity();
@@ -74,11 +75,12 @@ export class MapCamera implements CameraView {
     this.ratio = ratio;
     this.update();
   }
-  setView(next: Partial<MapView>) {
+  setView(next: Partial<MapView>, targetElevation = 0) {
     const v = { ...this.view, ...next };
-    if (![...v.center, v.zoom, v.pitch, v.bearing].every(Number.isFinite))
+    if (![...v.center, v.zoom, v.pitch, v.bearing, targetElevation].every(Number.isFinite))
       return;
     this.eyeHeight = null;
+    this.targetElevation = clamp(targetElevation, -1000, 1000);
     this.view = {
       center: [clamp(v.center[0], -180, 180), clamp(v.center[1], -85, 85)],
       zoom: clamp(v.zoom, 8, 21),
@@ -95,6 +97,7 @@ export class MapCamera implements CameraView {
     )
       return;
     this.view = { center: [...center], zoom: 19, pitch: 90, bearing };
+    this.targetElevation = 0;
     this.eyeHeight = Math.max(-1000, Math.min(1000, surfaceElevation)) + 1.8;
     this.update();
   }
@@ -114,7 +117,7 @@ export class MapCamera implements CameraView {
       c = mercator(this.view.center);
     this.setView({
       center: unmercator([c[0] + a[0] - b[0], c[1] + a[1] - b[1]]),
-    });
+    }, this.targetElevation);
   }
   pan(fromX: number, fromY: number, toX: number, toY: number) {
     const a = this.screenToGround(fromX, fromY),
@@ -130,12 +133,12 @@ export class MapCamera implements CameraView {
           x * Math.cos(r) + z * Math.sin(r),
           -x * Math.sin(r) + z * Math.cos(r),
         ),
-      });
+      }, this.targetElevation);
     }
   }
   zoomAt(delta: number, x = this.width / 2, y = this.height / 2) {
     const before = this.screenToGround(x, y);
-    this.setView({ zoom: this.view.zoom + delta });
+    this.setView({ zoom: this.view.zoom + delta }, this.targetElevation);
     const after = this.screenToGround(x, y);
     if (before && after) this.shift(before, after);
   }
@@ -219,13 +222,13 @@ export class MapCamera implements CameraView {
       this.eyeHeight === null
         ? new Vector3(
             -Math.sin(b) * Math.sin(p) * range,
-            Math.cos(p) * range,
+            this.targetElevation + Math.cos(p) * range,
             -Math.cos(b) * Math.sin(p) * range,
           )
         : new Vector3(0, this.eyeHeight, 0);
     const target =
       this.eyeHeight === null
-        ? Vector3.Zero()
+        ? new Vector3(0, this.targetElevation, 0)
         : new Vector3(Math.sin(b) * 25, this.eyeHeight, Math.cos(b) * 25);
     const up = new Vector3(
       Math.sin(b) * Math.cos(p),

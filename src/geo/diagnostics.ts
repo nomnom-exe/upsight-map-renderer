@@ -4,9 +4,9 @@
  * @author Norman
  */
 import type { GeoFeature, Position } from "./types.js";
-import { extentOf, pointsOf } from "./math.js";
+import { distance, extentOf, pointsOf } from "./math.js";
 import { buildingIdentity } from "./buildingGroups.js";
-import { ASPHALT_OFFSET, roadBaseHeight } from "./elevations.js";
+import { ASPHALT_OFFSET, gradeFraction, junctionIncline, roadBaseHeight } from "./elevations.js";
 import { SpatialIndex } from "../rendering/SpatialIndex.js";
 
 export interface SceneIssue {
@@ -81,13 +81,14 @@ export function auditScene(features: readonly GeoFeature[], options: { maxOperat
         }
         cuts.sort((x, y) => x - y);
         const h0 = heightAt(i - 1), h1 = heightAt(i);
+        const incline = road.model?.road?.estimatedApproach ? junctionIncline(road, i, distance(a, b)) : undefined;
         for (let j = 1; j < cuts.length; j++) {
           if (!spend(rings.reduce((n, ring) => n + ring.length, 0))) break outer;
           const lo = cuts[j - 1], hi = cuts[j], t = (lo + hi) / 2;
           if (hi - lo < 1e-9) continue;
           const p: Position = [a[0] + d[0] * t, a[1] + d[1] * t];
           if (!inside(p, rings[0]) || rings.slice(1).some(ring => inside(p, ring))) continue;
-          const heights = [h0 + (h1 - h0) * lo, h0 + (h1 - h0) * hi];
+          const heights = [h0 + (h1 - h0) * gradeFraction(lo, incline), h0 + (h1 - h0) * gradeFraction(hi, incline)];
           if (Math.min(...heights) < top && Math.max(...heights) + clearance > bottom) { blocked = true; break; }
         }
       }

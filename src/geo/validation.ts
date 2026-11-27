@@ -154,6 +154,7 @@ export function acceptValidatedFeature(f: GeoFeature): GeoFeature {
   if (f.model?.road) {
     if (f.model.road.elevations) Object.freeze(f.model.road.elevations);
     if (f.model.road.nodeIds) Object.freeze(f.model.road.nodeIds);
+    if (f.model.road.junctionRadii) Object.freeze(f.model.road.junctionRadii);
     Object.freeze(f.model.road);
   }
   if (f.model?.line) {
@@ -241,14 +242,19 @@ export function validateFeature(f: GeoFeature): GeoFeature {
         "park",
         "ground",
         "tree",
+        "batched",
         "charger",
         "asset", "label", "custom",
       ].includes(f.model.kind)
     )
       throw new Error("Unknown model recipe.");
+    if (f.model.boundsPadding !== undefined) {
+      if (f.model.kind !== "batched") throw new Error("Bounds padding requires a batched model.");
+      finite(f.model.boundsPadding, 0, 1000);
+    }
     if (f.model.fontSize !== undefined) finite(f.model.fontSize, 10, 40);
     if (f.model.replacement !== undefined && (typeof f.model.replacement !== "string" || !/^[\w%:.-]{1,160}$/.test(f.model.replacement))) throw new Error("Invalid replacement flag.");
-    if ((f.model.kind === "custom" || f.model.rendererId !== undefined) &&
+    if ((f.model.kind === "custom" || f.model.kind === "batched" || f.model.rendererId !== undefined) &&
         (typeof f.model.rendererId !== "string" || !/^[a-z][\w.-]{0,50}$/.test(f.model.rendererId))) throw new Error("Invalid custom rendererId.");
     if (f.model.length !== undefined) finite(f.model.length, 0.1, 1000);
     if (f.model.facade !== undefined && !["glass", "stone", "brick"].includes(f.model.facade))
@@ -304,8 +310,16 @@ export function validateFeature(f: GeoFeature): GeoFeature {
         !["left", "right", "both"].includes(f.model.road.sidewalkSide)
       )
         throw new Error("Invalid sidewalk side.");
+      if (f.model.road.estimatedApproach !== undefined && typeof f.model.road.estimatedApproach !== "boolean")
+        throw new Error("Invalid estimated approach flag.");
       const profile = f.model.road.elevations;
       const nodes = f.model.road.nodeIds;
+      const radii = f.model.road.junctionRadii;
+      if (radii !== undefined) {
+        if (f.geometry.type !== "LineString" || !Array.isArray(radii) || radii.length !== f.geometry.coordinates.length)
+          throw new Error("Road junction clearances must match its vertices.");
+        radii.forEach(value => finite(value, 0, 100));
+      }
       if (nodes && (f.geometry.type !== "LineString" || !Array.isArray(nodes) || nodes.length !== f.geometry.coordinates.length || nodes.some(n => !Number.isSafeInteger(n) || n <= 0)))
         throw new Error("Road node IDs must match its vertices.");
       if (profile) {
@@ -355,7 +369,7 @@ export function validateFeature(f: GeoFeature): GeoFeature {
       : f.model.kind === "road" || f.model.kind === "line"
         ? "LineString"
         : "Polygon";
-    if (f.model.kind !== "custom" && f.geometry.type !== required)
+    if (f.model.kind !== "custom" && f.model.kind !== "batched" && f.geometry.type !== required)
       throw new Error(`Model ${f.model.kind} requires ${required}.`);
   }
   const result = Object.freeze({
@@ -368,7 +382,7 @@ export function validateFeature(f: GeoFeature): GeoFeature {
     ...(f.model
       ? {
           model: Object.freeze({
-            ...fields(f.model, ["kind", "replacement", "rendererId", "fontSize", "facade", "family", "assetId", "length", "heading"]),
+            ...fields(f.model, ["kind", "replacement", "rendererId", "fontSize", "boundsPadding", "facade", "family", "assetId", "length", "heading"]),
             ...(f.model.omitSupports
               ? { omitSupports: Object.freeze([...f.model.omitSupports]) }
               : {}),
@@ -378,8 +392,9 @@ export function validateFeature(f: GeoFeature): GeoFeature {
             ...(f.model.road
               ? {
                   road: Object.freeze({
-                    ...fields(f.model.road, ["lanes", "footway", "paved", "sidewalk", "sidewalkSide", "surfaceHidden"]),
+                    ...fields(f.model.road, ["lanes", "footway", "paved", "sidewalk", "sidewalkSide", "surfaceHidden", "estimatedApproach"]),
                     ...(f.model.road.nodeIds ? { nodeIds: Object.freeze([...f.model.road.nodeIds]) } : {}),
+                    ...(f.model.road.junctionRadii ? { junctionRadii: Object.freeze([...f.model.road.junctionRadii]) } : {}),
                     ...(f.model.road.elevations
                       ? {
                           elevations: Object.freeze([

@@ -22,18 +22,44 @@ export function surfaceFragment(body: string, engine?: AbstractEngine) {
 export const CITY_VERTEX = `precision highp float;
 attribute vec3 position; attribute vec3 tint; attribute float featureKey; attribute vec3 surface;
 uniform mat4 mapMatrix; uniform float selectedKey;
-varying vec3 color; varying vec3 uvMaterial; varying float selected;
+varying vec3 color; varying vec3 uvMaterial; varying float selected; varying vec2 groundMetres;
 void main(){
  gl_Position=mapMatrix*vec4(position,1.0);
  // Give road paint a small depth offset in clip space. This keeps markings
  // just centimetres above the road from flickering at a distance.
  bool roadPaint=(surface.z>4.5 && surface.z<5.5)||(surface.z>10.5 && surface.z<11.5)||(surface.z>12.5 && surface.z<13.5);
  if(roadPaint)gl_Position.z-=0.000001*gl_Position.w;
- color=tint;uvMaterial=surface;selected=abs(featureKey-selectedKey)<0.25?1.0:0.0;
+ // Roadways take precedence over same-grade footpaths at a mapped crossing.
+ // Keep the preference below the existing paint bias and preserve bridge heights.
+ bool laneSurface=surface.z>=18.0 && surface.z<=28.0;
+ if((surface.z>13.5 && surface.z<15.5)||laneSurface)gl_Position.z-=0.0000005*gl_Position.w;
+ groundMetres=position.xz;
+ color=tint;uvMaterial=surface;
+ if(laneSurface){
+   // Ribbon vertices carry signed half-width and distance along the mapped way.
+   // Interpolate a lateral coordinate measured from one road edge instead.
+   float halfWidth=abs(surface.x), lanes=surface.z-16.;
+   uvMaterial.x=surface.x+halfWidth;
+   groundMetres=vec2(2.*halfWidth/lanes,lanes);
+ }
+ selected=abs(featureKey-selectedKey)<0.25?1.0:0.0;
 }`;
 const citySurface = `
-varying vec3 color; varying vec3 uvMaterial; varying float selected;
+varying vec3 color; varying vec3 uvMaterial; varying float selected; varying vec2 groundMetres;
 float noise(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+// A small continuous variation in pavement reflectance, sampled in local metres.
+float grainCell(vec2 p){
+ vec2 q=fract(p*vec2(.131,.173));return fract((q.x+7.37)*(q.y+19.41)*13.17);
+}
+vec3 asphaltTone(vec3 base){
+ vec2 footprint=pixelWidth(groundMetres);
+ float fade=1.-smoothstep(.12,.38,max(footprint.x,footprint.y));
+ if(fade<=0.)return base;
+ vec2 uv=groundMetres*1.75, cell=floor(uv), f=fract(uv);f=f*f*(3.-2.*f);
+ float a=mix(grainCell(cell),grainCell(cell+vec2(1.,0.)),f.x);
+ float b=mix(grainCell(cell+vec2(0.,1.)),grainCell(cell+vec2(1.,1.)),f.x);
+ return base*(1.+.045*(mix(a,b,f.y)-.5)*fade);
+}
 float band(float p,float low,float high,float aa){
  return smoothstep(low-aa,low+aa,p)*(1.0-smoothstep(high-aa,high+aa,p));
 }
@@ -41,6 +67,17 @@ float windowMask(vec2 f,vec2 aa,vec2 low,vec2 high){
  return band(f.x,low.x,high.x,aa.x)*band(f.y,low.y,high.y,aa.y);
 }
 float detailFade(vec2 aa){return 1.0-smoothstep(.18,.55,max(aa.x,aa.y));}
+float strokeCoverage(float at,float dx,float halfStroke){
+ dx=max(dx,.001);
+ float cover=clamp((min(at+dx*.5,halfStroke)-max(at-dx*.5,-halfStroke))/dx,0.,1.);
+ return cover*(1.-smoothstep(.12,.28,dx));
+}
+float dashCoverage(float along,float aa){
+ aa=max(aa,.001);
+ float phase=abs(mod(along+1.75,7.)-3.5);
+ float dash=1.-smoothstep(1.75-aa*.5,1.75+aa*.5,phase);
+ return mix(dash,.5,smoothstep(1.75,7.,aa));
+}
 void main(){
  vec3 c=color; vec2 uv=uvMaterial.xy; float m=uvMaterial.z;
  // The whole number picks the surface type. The first decimal digit picks one
@@ -82,10 +119,22 @@ void main(){
    // Draw a solid line when a 3.5-metre dash is smaller than a pixel.
    if(pixelWidth(uv.y)<3.5 && mod(uv.y,7.0)>3.5)discard;
  } else if((m>4.5 && m<5.5)||(m>10.5 && m<11.5)){
-   // Hide road markings when they get too narrow to see.
-   // Otherwise they flicker as the map moves.
-   if(pixelWidth(uv.x)>.2)discard;
-   if(m<5.5 && mod(uv.y,7.0)>3.5)discard;
+   // Integrate coverage across the pixel footprint. Thin paint gently recedes
+   // into this road's asphalt as the viewing distance or camera pitch increases.
+   float coverage=strokeCoverage(uv.x,pixelWidth(uv.x),m<5.5?.06:.05);
+   if(m<5.5)coverage*=dashCoverage(uv.y,pixelWidth(uv.y));
+   if(coverage<.002)discard;
+   vec3 paint=m<5.5?vec3(.910,.902,.839):vec3(.882,.875,.800);
+   c=mix(asphaltTone(color),paint,coverage);
+ } else if(m>17.5 && m<28.5){
+   // Calculate the nearest interior divider in constant time for any mapped lane count.
+   // Keep the same dash phase, physical width and subpixel filtering at both detail levels.
+   float laneWidth=groundMetres.x, lanes=groundMetres.y;
+   float divider=clamp(floor(uv.x/laneWidth+.5),1.,lanes-1.)*laneWidth;
+   float coverage=strokeCoverage(uv.x-divider,pixelWidth(uv.x),.06)*dashCoverage(uv.y,pixelWidth(uv.y));
+   c=mix(color,vec3(.910,.902,.839),coverage);
+ } else if(m>13.5 && m<14.5){
+   c=asphaltTone(color);
  }
  else if(m>5.5 && m<6.5){float ripple=sin(uv.x*.12+sin(uv.y*.03));c*=.98+.018*ripple;}
  else if(m>7.5 && m<8.5){

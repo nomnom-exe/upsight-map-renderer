@@ -83,3 +83,22 @@ it("does not complete a cancelled route after the worker fails while a newer rou
   expect(current.mock.calls[0][0].durationSeconds).toBe(20);
   resolver.dispose();
 });
+
+it("sends reviewed solid footprints once with the road revision and skips open or cleared structures", () => {
+  const worker = new WorkerStub(), resolver = new RouteSurfaceResolver(worker);
+  const footprint: GeoFeature = {
+    id: "block", source: "city", layer: "buildings", label: "Block",
+    geometry: { type: "Polygon", coordinates: [[[103.8, 1.3], [103.801, 1.3], [103.8, 1.301]]] },
+    style: DEFAULT_STYLE, model: { kind: "building" }, properties: { datasetId: "test", clearanceReviewCount: 1 },
+  };
+  resolver.setRoads([road, footprint, { ...footprint, id: "clear", properties: { datasetId: "test", clearanceReviewCount: 0 } },
+    { ...footprint, id: "open", model: { kind: "building", family: "canopy" } }], route.positions[0]);
+  resolver.resolve(route, vi.fn());
+  const request = worker.postMessage.mock.calls[0][0];
+  expect(request.roads?.map(f => f.id)).toEqual(["road", "block"]);
+  expect(request.roads?.[1].properties).toEqual({});
+  worker.reply(request.id);
+  resolver.resolve(route, vi.fn());
+  expect(worker.postMessage.mock.calls[1][0].roads).toBeUndefined();
+  resolver.dispose();
+});

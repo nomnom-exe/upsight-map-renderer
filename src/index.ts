@@ -24,6 +24,7 @@ export { RoadSurfaceIndex } from "./geo/routeSurface.js";
 export { RouteSurfaceResolver } from "./geo/RouteSurfaceResolver.js";
 export type { SurfaceWorker } from "./geo/RouteSurfaceResolver.js";
 export type { RendererExtension, RendererExtensionFactory, ExtensionFrame } from "./rendering/extensions.js";
+export type { BatchedGeometryBuilder, BatchedGeometryContext } from "./rendering/batchedGeometry.js";
 export { LabelLayer } from "./rendering/LabelLayer.js";
 export { auditScene } from "./geo/diagnostics.js";
 export type { SceneIssue } from "./geo/diagnostics.js";
